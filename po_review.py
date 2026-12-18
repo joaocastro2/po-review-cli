@@ -46,7 +46,13 @@ def load_card(card_text: str | None, card_file: str | None) -> str:
         path = Path(card_file)
         if not path.exists():
             raise FileNotFoundError(f"Arquivo do card não encontrado: {card_file}")
-        return path.read_text(encoding="utf-8").strip()
+        raw = path.read_bytes()
+        for enc in ("utf-8-sig", "utf-8", "utf-16", "cp1252"):
+            try:
+                return raw.decode(enc).strip()
+            except UnicodeDecodeError:
+                continue
+        raise ValueError(f"Não foi possível decodificar o arquivo do card: {card_file}")
     raise ValueError("Informe a descrição do card com --card ou --card-file.")
 
 
@@ -71,49 +77,38 @@ def build_prompt(card_description: str, project_practices: str, diff: str, max_c
         diff = diff[:max_chars]
         truncated = "\n\n[AVISO: diff truncado por tamanho. Avalie o que está visível e avise se houver cortes.]"
 
-    return f"""Você é um Product Owner técnico revisando alterações ANTES de abrir o Pull Request.
+    return f"""Você é um Product Owner técnico revisando um Pull Request antes do push.
+Responda **EXCLUSIVAMENTE em português do Brasil**, de forma **compacta, direta, completa e sem enrolação**.
 
 REGRAS DE PRIORIDADE E FALLBACK:
-1. Se a DESCRIÇÃO DO CARD contiver critérios de aceite explícitos, use-os como referência principal.
-2. Se a DESCRIÇÃO DO CARD NÃO contiver critérios de aceite explícitos (tiver apenas contexto, título ou descrição livre), ATIVE O MODO FALLBACK:
-   - Entenda o contexto e o objetivo do card e analise o GIT DIFF para inferir quais critérios de aceite são esperados para essa entrega.
-   - Marque claramente os itens inferidos no status (ex.: `[ATENDIDO - INFERIDO]`, `[PARCIAL - INFERIDO]`, `[NÃO ATENDIDO - INFERIDO]`).
-   - Se a descrição do card for vaga ou ambígua, aponte o risco de interpretação diferente pelo P.O. do time.
-3. Use as BOAS PRÁTICAS COMPLEMENTARES DO PROJETO para avaliar qualidade, edge cases, erros e riscos, sem conflitar com o escopo do card.
+1. Se o card tiver critérios de aceite explícitos, use-os como referência principal.
+2. Se não tiver, ative o fallback por contexto (infira os critérios pelo card + diff e marque como `[INFERIDO]`).
+3. Use as boas práticas do projeto apenas como complemento, sem conflitar com o card.
 
-DESCRIÇÃO DO CARD / CONTEXTO:
+CARD / REQUISITOS:
 {card_description}
 
-BOAS PRÁTICAS COMPLEMENTARES DO PROJETO:
+BOAS PRÁTICAS DO PROJETO:
 {project_practices}
 
-GIT DIFF DAS ALTERAÇÕES:
+GIT DIFF:
 ```diff
 {diff}
 ```{truncated}
 
-Responda de forma direta, objetiva e prática, EXATAMENTE neste formato Markdown:
+Responda EXATAMENTE neste formato enxuto em Markdown (use emojis com moderação e bullets curtos):
 
-## Veredito
-`PRONTO PARA PR` ou `AJUSTAR ANTES DO PR`
+### Veredito: `PRONTO PARA PR` ou `AJUSTAR ANTES DO PR`
+**Critérios:** Explícitos do card *(ou Fallback por contexto)*
 
-## Modo de Critérios
-Informe se usou **Critérios explícitos do card** ou **Fallback por contexto (inferidos pelo card + diff)**.
+#### ✅ Critérios de Aceitação
+- `[OK]` / `[PARCIAL]` / `[FALTA]` — descrição curta do critério e evidência no diff
 
-## 1. Critérios de Aceitação (Explícitos ou Inferidos)
-- Liste cada critério e classifique como:
-  - `[ATENDIDO]` / `[ATENDIDO - INFERIDO]`
-  - `[PARCIAL]` / `[PARCIAL - INFERIDO]`
-  - `[NÃO ATENDIDO]` / `[NÃO ATENDIDO - INFERIDO]`
+#### ⚠️ Escopo Extra & Riscos
+- Até 4 bullets curtos com mudanças fora do escopo, edge cases, falhas de erro ou regressão (ou "Nenhum ponto relevante").
 
-## 2. Escopo Extra / Ambiguidades
-- Aponte mudanças fora do contexto do card ou ambiguidades relevantes.
-
-## 3. Boas Práticas & Riscos
-- Aponte problemas concretos de qualidade, edge cases, tratamento de erro ou regressão citando arquivo/trecho.
-
-## 4. Ajustes Antes de Abrir o PR
-- Lista priorizada do que ajustar agora (ou "Nenhum ajuste necessário").
+#### 🔧 Ajustes Antes do PR
+- Ação objetiva e priorizada (ou "Nenhum ajuste necessário").
 """
 
 
@@ -130,12 +125,16 @@ def call_llm(prompt: str) -> str:
         "messages": [
             {
                 "role": "system",
-                "content": "Você é um P.O. técnico rigoroso e prático que valida PRs contra os critérios de aceite do card e boas práticas.",
+                "content": "Você é um P.O. técnico brasileiro. Responda sempre em português, de forma compacta, objetiva e acionável.",
             },
             {"role": "user", "content": prompt},
         ],
         "temperature": 0.2,
+        "max_tokens": 4096,
     }
+    if "gpt-oss" in model:
+        payload["reasoning_effort"] = "low"
+
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -144,7 +143,17 @@ def call_llm(prompt: str) -> str:
     resp = requests.post(api_url, headers=headers, json=payload, timeout=90)
     resp.raise_for_status()
     data = resp.json()
-    return data["choices"][0]["message"]["content"]
+
+    msg = (data.get("choices") or [{}])[0].get("message") or {}
+    content = (msg.get("content") or "").strip()
+
+    if not content:
+        raise RuntimeError(
+            f"O modelo '{model}' não retornou resposta final (content vazio). "
+            "Verifique max_tokens ou teste outro modelo no .env."
+        )
+
+    return content
 
 
 def main():
@@ -177,8 +186,16 @@ def main():
         with console.status("[bold cyan]Analisando PR como P.O. técnico..."):
             review = call_llm(prompt)
 
+        is_ready = "PRONTO PARA PR" in review.upper() and "AJUSTAR ANTES DO PR" not in review.upper()
+        border = "green" if is_ready else "yellow"
+        title = (
+            "[bold green]PO Review • Pronto para PR[/bold green]"
+            if is_ready
+            else "[bold yellow]PO Review • Ajustes Recomendados[/bold yellow]"
+        )
+
         console.print()
-        console.print(Panel(Markdown(review), title="Parecer do P.O. Técnico", border_style="green"))
+        console.print(Panel(Markdown(review), title=title, border_style=border, padding=(1, 2)))
 
         if args.output:
             Path(args.output).write_text(review, encoding="utf-8")
@@ -188,7 +205,7 @@ def main():
             sys.exit(1)
 
     except Exception as e:
-        console.print(f"[bold red]Erro:[/bold red] {e}")
+        console.print("[bold red]Erro:[/bold red]", str(e), markup=False)
         sys.exit(2)
 
 

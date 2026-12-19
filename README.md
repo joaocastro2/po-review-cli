@@ -2,15 +2,25 @@
 
 Ferramenta CLI local que atua como **Product Owner técnico** antes do `git push` e da abertura de Pull Request.
 
-Ela avalia o `git diff` priorizando os **critérios de aceite da descrição do card** — com **fallback automático por contexto** quando o card não traz critérios explícitos — e cruza com as **boas práticas complementares do projeto**.
+Ela compara o seu `git diff` com os **critérios de aceite da descrição do card** — com **fallback automático por contexto** quando o card não traz critérios explícitos — e cruza com as **boas práticas complementares do projeto** (`.po-rules.md`).
 
-## Como funciona
+## Funcionalidades
 
-1. **Prioridade ao card:** extrai e avalia os critérios de aceite descritos no card.
-2. **Fallback por contexto:** quando não há critérios explícitos, infere os critérios esperados a partir do contexto do card e do `git diff` (sinalizando os itens inferidos).
-3. **Boas práticas & escopo:** verifica *scope creep*, edge cases, tratamento de erros e riscos antes de você abrir o PR para o time.
+- **Prioridade ao card:** extrai e avalia cada critério de aceite descrito na tarefa (`[OK]`, `[PARCIAL]`, `[FALTA]`).
+- **Fallback por contexto:** se o card não tiver critérios explícitos, infere o esperado a partir do contexto + `git diff` e marca os itens como `[INFERIDO]`.
+- **Escopo extra e boas práticas:** aponta *scope creep*, edge cases, falhas de tratamento de erro e riscos de regressão.
+- **Filtro inteligente de diff:** ignora lockfiles, minificados, imagens e pastas de build (`dist/`, `build/`).
+- **Saída compacta e visual no terminal:** painel colorido em Markdown via `rich` — **verde** para `PRONTO PARA PR` e **amarelo** para `AJUSTAR ANTES DO PR`.
+- **Leitura tolerante de encoding:** suporta arquivos de card em UTF-8, UTF-8 com BOM, UTF-16 e CP1252.
+- **Exit code para automações:** retorna `0` quando aprovado e `1` quando recomenda ajustes (útil para hooks `pre-push`).
 
-## Instalação local
+## Pré-requisitos
+
+- **Python 3.10+**
+- **Git** instalado e no `PATH`
+- Chave de API compatível com OpenAI (ex.: Groq)
+
+## Instalação
 
 ```bash
 git clone [https://github.com/joaocastro2/po-review-cli.git](https://github.com/joaocastro2/po-review-cli.git)
@@ -19,22 +29,87 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Preencha `AI_API_KEY` no arquivo `.env`.
+No PowerShell (Windows):
 
-## Uso
-
-```bash
-python po_review.py --card "Descrição ou critérios de aceite do card"
+```powershell
+git clone [https://github.com/joaocastro2/po-review-cli.git](https://github.com/joaocastro2/po-review-cli.git)
+cd po-review-cli
+pip install -r requirements.txt
+copy .env.example .env
 ```
 
-Com descrição em arquivo (ideal para cards maiores no PowerShell):
+Edite o `.env` e preencha sua `AI_API_KEY`:
+
+```env
+AI_API_URL=[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)
+AI_API_KEY=sua_chave_aqui
+AI_MODEL=openai/gpt-oss-20b
+BASE_BRANCH=main
+```
+
+## Como usar (a partir de qualquer repositório)
+
+Entre na pasta do projeto onde você fez as alterações e aponte para o caminho onde o `po_review.py` está salvo.
+
+### 1. Alterações já commitadas na branch (antes do `git push`)
+
+Compara tudo que foi commitado na sua branch em relação à `main` (ou outra branch base):
 
 ```powershell
 @'
-Contexto: ajuste de timeout no webhook
+Contexto: descrição do card
 Critérios de aceite:
-- Configurar timeout de 5s sem quebrar o fluxo atual
-'@ > $env:TEMP\card.txt
+- Critério 1
+- Critério 2
+'@ | Set-Content -Path "$env:TEMP\card.txt" -Encoding utf8
 
-python po_review.py --card-file "$env:TEMP\card.txt"
+python "C:\caminho\para\po-review-cli\po_review.py" --base main --card-file "$env:TEMP\card.txt"
 ```
+
+### 2. Alterações em *staged* (depois do `git add`, antes do `git commit`)
+
+```powershell
+python "C:\caminho\para\po-review-cli\po_review.py" --staged --card-file "$env:TEMP\card.txt"
+```
+
+### 3. Cards curtos (direto no comando)
+
+```powershell
+python "C:\caminho\para\po-review-cli\po_review.py" --base main --card "Adicionar validação de CPF no cadastro"
+```
+
+### 4. Salvar o parecer em Markdown
+
+```powershell
+python "C:\caminho\para\po-review-cli\po_review.py" --base main --card-file "$env:TEMP\card.txt" --output "$env:TEMP\po-report.md"
+```
+
+## Parâmetros disponíveis
+
+| Flag | Descrição |
+|---|---|
+| `--card` | Texto curto com a descrição/critérios do card. |
+| `--card-file` | Caminho para arquivo `.txt` ou `.md` com a descrição completa do card. |
+| `--base` | Branch base para o `git diff` (padrão: `main` ou `BASE_BRANCH` do `.env`). |
+| `--staged` | Revisa apenas alterações adicionadas via `git add`. |
+| `--rules` | Caminho para arquivo de boas práticas do projeto (padrão: `.po-rules.md`). |
+| `--output` | Exporta o parecer em formato Markdown para um arquivo. |
+
+## Regras de boas práticas (`.po-rules.md`)
+
+O script busca as regras nesta ordem:
+1. `.po-rules.md` na raiz do repositório que você está revisando.
+2. `~/.po-review/default-rules.md` (fallback global opcional na sua máquina).
+3. Conjunto padrão embutido no script.
+
+## Dicas para Windows / PowerShell
+
+- Prefira `| Set-Content -Path "$env:TEMP\card.txt" -Encoding utf8` ao usar *here-strings* (`@' ... '@`) para evitar problemas de encoding.
+- Certifique-se de rodar a partir da pasta do **repositório alvo**, passando o caminho completo até o `po_review.py`.
+
+## Estrutura do projeto
+
+- `po_review.py` — CLI principal
+- `.po-rules.md` — boas práticas complementares de revisão
+- `.env.example` — modelo das variáveis de ambiente
+- `requirements.txt` — dependências Python (`requests`, `python-dotenv`, `rich`)
